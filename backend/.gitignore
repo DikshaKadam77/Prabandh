@@ -1,0 +1,16 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# secrets and local data: NEVER commit these
+.env
+db.sqlite3
+
+# editor and system files
+.vscode/
+.DS_Store
+
+# for the React app later
+node_modules/

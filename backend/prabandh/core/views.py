@@ -1,0 +1,294 @@
+from datetime import datetime, timezone
+
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+import re
+from . import mongo
+from .schemas import coerce_query_value, normalize_schema, validate_attributes
+
+from .serializers import (
+    ProductSerializer,
+    StoreSerializer, 
+    StoreTypeSerializer,
+    TenantSerializer,
+)
+from .utils import (
+    Conflict,
+    present_store,
+    present_store_type, 
+    present_tenant,
+    to_oid,
+    present_product
+)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+def rupees_to_paise(price):
+    return int(price*100)
+
+def get_tenant(slug):
+    tenant = mongo.get_db().tenants.find_one({"slug": slug})
+    if not tenant:
+        raise NotFound("Tenant not found.")
+    return tenant
+
+def get_store_type(tenant, key):
+    types = list(
+        mongo.get_db().store_types.find(
+            {"key": key, "tenant_id": {"$in": [tenant["_id"], None]}}
+        )
+    )
+    return types[0] if types else None
+
+def get_store(tenant, store_id):
+    store = mongo.get_db().stores.find_one(
+        {"_id": to_oid(store_id, "Store"), "tenant_id": tenant["_id"]}
+    )
+    if not store:
+        raise NotFound("Store not found.")
+    return store
+
+
+def get_product(tenant, product_id):
+    product = mongo.get_db().products.find_one(
+        {"_id": to_oid(product_id, "Product"), "tenant_id": tenant["_id"]}
+    )
+    if not product:
+        raise NotFound("Product not found.")
+    return product
+
+def get_page_params(request):
+    try:
+        limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)
+        offset = max(int(request.query_params.get("offset", 0)), 0)
+    except ValueError:
+        raise ValidationError({"detail": "limit and offset must be whole numbers."}) from None
+    return limit, offset
+
+class HealthView(APIView):
+    def get(self, request):
+        try:
+            mongo.get_db().command("ping")
+            return Response({"status": "ok", "mongo": "connected"})
+        except PyMongoError as e:
+            return Response(
+                {"status": "error", "mongo": "unreachable", "detail": str(e)[:200]},
+                status=503,
+            )
+
+
+class TenantListView(APIView):
+    def get(self, request):
+        docs = mongo.get_db().tenants.find().sort("name", 1)
+        return Response([present_tenant(d) for d in docs])
+
+    def post(self, request):
+        s = TenantSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        doc = {**s.validated_data, "created_at": now()}
+        try:
+            doc["_id"] = mongo.get_db().tenants.insert_one(doc).inserted_id
+        except DuplicateKeyError:
+            raise Conflict("A tenant with this slug already exists.") from None
+        return Response(present_tenant(doc), status=201)
+
+
+class TenantDetailView(APIView):
+    def get(self, request, slug):
+        return Response(present_tenant(get_tenant(slug)))
+
+
+class StoreTypeListView(APIView):
+    """Built-in types + this tenant's own custom types."""
+
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        docs = mongo.get_db().store_types.find(
+            {"tenant_id": {"$in": [tenant["_id"], None]}}
+        ).sort("key", 1)
+        return Response([present_store_type(d) for d in docs])
+    
+        
+
+    def post(self, request, slug):
+        tenant = get_tenant(slug)
+        s = StoreTypeSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        doc = {
+            "tenant_id": tenant["_id"],
+            "key": d["key"],
+            "label": d["label"],
+            "fields": normalize_schema(d["fields"]),
+            "created_at": now(),
+        }
+        try:
+            mongo.get_db().store_types.insert_one(doc)
+        except DuplicateKeyError:
+            raise Conflict("You already have a store type with this key.") from None
+        return Response(present_store_type(doc), status=201)
+    
+#  Store list 
+
+class StoreListView(APIView):
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        docs = mongo.get_db().stores.find({"tenant_id": tenant["_id"]}).sort("name", 1)
+        return Response([present_store(d) for d in docs])
+    
+    def post(self, request, slug):
+        tenant = get_tenant(slug)
+        s = StoreSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        
+        if not get_store_type(tenant, d["store_type"]):
+            raise ValidationError({"store_type": [f"Unknown store type '{d['store_type']}',"]})
+        
+        doc = {**d, "tenant_id": tenant["_id"], "created_at": now()}
+        try:
+            doc["_id"] = mongo.get_db().stores.insert_one(doc).inserted_id
+        except DuplicateKeyError:
+            raise Conflict("You already have a store with this name.") from None
+        return Response(present_store(doc), status=201)
+    
+    
+class StoreDetailView(APIView):
+    def get(self, request, slug, store_id):
+        tenant = get_tenant(slug)
+        return Response(present_store(get_store(tenant, store_id)))
+    
+    def delete(self, request, slug, store_id):
+        tenant = get_tenant(slug)
+        store = get_store(tenant, store_id)
+        db = mongo.get_db()
+        if db.products.count_documents(
+            {"tenant_id": tenant["_id"], "store_type": store["_id"]}, limit=1
+            
+        ):
+            raise Conflict("This store still has products. Delete them first.")
+        db.stores.delete_one({"_id": store["_id"]})
+        return Response(status=204)
+    
+    
+class ProductListView(APIView):
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query = {"tenant_id": tenant["_id"]}
+        params = request.query_params
+        store = None
+        if params.get("store"):
+            store = get_store(tenant, params["store"])
+            query["store_id"] = store["_id"]
+            
+        if params.get("q"):
+            query["name"] = {"$regex": re.escape(params["q"][:80]), "$options": "i"}
+        
+        attr_filters = {k[5:]: v for k, v in params.items() if k.startswith("attr.")}
+        if attr_filters:
+            if not store:
+                raise ValidationError({"detail": "Filtering by attr.* needs ?store=<id> too."})
+            store_type = get_store_type(tenant, store["store_type"])
+            fields = {f["key"]: f for f in store_type["fields"]}
+            for key, raw in attr_filters.items():
+                if key not in fields:
+                    raise ValidationError({f"attr.{key}": ["Not a field of this store's type."]})
+                try:
+                    query[f"attributes.{key}"] = coerce_query_value(fields[key], raw)
+                except ValueError as e:
+                    raise ValidationError({f"attr.{key}": [str(e)]}) from None
+        
+        limit, offset = get_page_params(request)
+        coll = mongo.get_db().products
+        total = coll.count_documents(query)
+        docs = coll.find(query).sort([("name", 1), ("_id", 1)]).skip(offset).limit(limit)
+        return Response({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": [present_product(d) for d in docs],
+        })    
+    def post(self, request, slug):
+        tenant = get_tenant(slug)
+        s = ProductSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        
+        try:
+            store = get_store(tenant, d["store"])
+        except NotFound:
+            raise ValidationError({"store": ["Store not found for this tenant."]})
+        
+        store_type = get_store_type(tenant, store["store_type"])
+        attrs, errors = validate_attributes(store_type["fields"], d["attributes"])
+        if errors:
+            raise ValidationError({"attributes": errors})
+        
+        doc = {
+            "tenant_id": tenant["_id"],
+            "store_id": store["_id"],
+            "name": d["name"],
+            "sku": d["sku"], 
+            "price_paise": rupees_to_paise(d["price"]),
+            "stock": d["stock"],
+            "attributes": attrs,
+            "created_at": now(),
+            "updated_at": now(),
+            
+        }
+        
+        try:
+            doc["_id"] = mongo.get_db().products.insert_one(doc).inserted_id
+        except DuplicateKeyError:
+            raise Conflict("This store already has a product with that SKU.") from None
+        return Response(present_product(doc), status=201)
+    
+class ProductDetailView(APIView):
+    def get(self, request, slug, product_id):
+        tenant = get_tenant(slug)
+        return Response(present_product(get_product(tenant, product_id)))
+    
+    def patch(self, request, slug, product_id):
+        tenant = get_tenant(slug)
+        product = get_product(tenant, product_id)
+        
+        s = ProductSerializer(data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        
+        changes = {}
+        for field in ("name", "sku", "stock"):
+            if field in d:
+                changes[field] = d[field]
+                
+        if "price" in d:
+            changes["price_paise"] = rupees_to_paise(d["price"])
+        if "attributes" in d:
+            store = get_store(tenant, product["store_id"])
+            store_type = get_store_type(tenant, store["store_type"])
+            attrs, errors = validate_attributes(store_type["fields"], d["attributes"])
+            if errors:                    
+                raise ValidationError({"attributes": errors})
+            changes["attributes"] = attrs
+                
+        if not changes:
+            raise ValidationError({"details": "Nothing to update."})
+            
+        changes["updated_at"] = now()
+        try:
+            mongo.get_db().products.update_one({"_id": product["_id"]}, {"$set": changes})
+        except DuplicateKeyError:
+            raise Conflict("This store already has a product with that SKU.") from None
+        return Response(present_product(get_product(tenant, product_id)))
+    
+    def delete(self, request, slug, product_id):
+        tenant = get_tenant(slug)
+        product = get_product(tenant, product_id)
+        mongo.get_db().products.delete_one({"_id": product["_id"]})
+        return Response(status=204)
