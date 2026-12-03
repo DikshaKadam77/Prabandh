@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from rest_framework.permissions import AllowAny
 from .permissions import TenantRolePermission 
@@ -6,6 +6,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from .stock import apply_movement
 
 import re
 from .auth import hash_password, make_token, verify_password
@@ -16,6 +17,7 @@ from .serializers import (
     RegisterSerializer,
     LoginSerializer,
     ProductSerializer,
+    StockMovementsSerializer,
     StoreSerializer, 
     StoreTypeSerializer,
     TenantSerializer,
@@ -29,6 +31,7 @@ from .utils import (
     present_product,
     present_user,
     Unauthorized,
+    present_movement,
 )
 
 
@@ -76,6 +79,13 @@ def get_page_params(request):
     except ValueError:
         raise ValidationError({"detail": "limit and offset must be whole numbers."}) from None
     return limit, offset
+
+def get_int_param(request, name, default, low, high):
+    try:
+        value = int(request.query_params.get(name, default))
+    except ValueError:
+        raise ValidationError({name: ["Must be a whole number."]}) from None
+    return min(max(value, low), high)
 
 class HealthView(APIView):
     permission_classes = [AllowAny]
@@ -349,3 +359,82 @@ class MeView(APIView):
         if request.user is None:
             raise Unauthorized()
         return Response(present_user(request.user))
+    
+class ProductStockView(APIView):
+    permission_classes = [TenantRolePermission]
+    
+    def post(self, request, slug, product_id):
+        tenant = get_tenant(slug)
+        product = get_product(tenant, product_id)
+        
+        s = StockMovementsSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        
+        movement = apply_movement(tenant, product, request.user, d["type"], d["quantity"], d["reason"])
+        return Response(present_movement(movement), status=201)
+    
+    def get(self, request, slug, product_id):
+        tenant = get_tenant(slug)
+        product = get_product(tenant, product_id)
+        
+        limit, offset = get_page_params(request)
+        query = {"tenant_id": tenant["_id"], "product_id": product["_id"]}
+        coll = mongo.get_db().stock_movements
+        total = coll.count_documents(query)
+        docs = coll.find(query).sort([("created_at", -1), ("_id", -1)]).skip(offset).limit(limit)
+        return Response({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": [present_movement(d) for d in docs],
+        })
+        
+class LowStockView(APIView):
+    permission_classes = [TenantRolePermission]
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        threshold = get_int_param(request, "threshold", 5, 0, 100000)
+        query = {"tenant_id": tenant["_id"], "stock": {"$lte": threshold}}
+        if request.query_params.get("store"):
+            store = get_store(tenant, request.query_params["store"])
+            query["store_id"] = store["_id"]
+            
+        limit, offset = get_page_params(request)
+        coll = mongo.get_db().products
+        total = coll.count_documents(query)
+        docs = coll.find(query).sort([("stock", 1), ("name", 1), ("_id", 1)]).skip(offset).limit(limit)
+        return Response({
+            "threshold": threshold,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": [present_product(d) for d in docs],
+        })
+        
+class ExpiringView(APIView):
+    permission_classes = [TenantRolePermission]
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        days = get_int_param(request, "days", 30, 0, 3650)
+        today = datetime.now(timezone.utc).date()
+        until = (today + timedelta(days=days)).isoformat()
+        query = {"tenant_id": tenant["_id"], "attributes.expiry_date": {"$lte": until}}
+        if request.query_params.get("store"):
+            store = get_store(tenant, request.query_params["store"])
+            query["store_id"] = store["_id"]
+
+        limit, offset = get_page_params(request)
+        coll = mongo.get_db().products
+        total = coll.count_documents(query)
+        docs = coll.find(query).sort([("attributes.expiry_date", 1), ("_id", 1)]).skip(offset).limit(limit)
+        return Response({
+            "today": today.isoformat(),
+            "until": until,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": [present_product(d) for d in docs],
+        })

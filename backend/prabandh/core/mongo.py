@@ -1,7 +1,7 @@
 from functools import lru_cache
 
 from django.conf import settings
-from pymongo import ASCENDING, MongoClient
+from pymongo import ASCENDING,DESCENDING, MongoClient
 
 
 @lru_cache(maxsize=1)
@@ -32,3 +32,5 @@ def ensure_indexes(db=None):
     )
     db.users.create_index([("email", ASCENDING)], unique=True)
     db.memberships.create_index([("user_id", ASCENDING), ("tenant_id", ASCENDING)], unique=True)
+    
+    db.stock_movements.create_index([("tenant_id", ASCENDING), ("product_id", ASCENDING), ("created_at", DESCENDING)])

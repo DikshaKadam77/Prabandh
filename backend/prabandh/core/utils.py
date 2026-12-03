@@ -2,7 +2,8 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from rest_framework.exceptions import APIException, NotFound
 
-
+def _iso(dt):
+    return dt.isoformat() if dt else None
 
 class Conflict(APIException):
     status_code = 409
@@ -71,4 +72,15 @@ def present_product(d):
         "updated_at": d["updated_at"].isoformat(),
     }
 
+def present_movement(m):
+    return {
+        "id": str(m["_id"]),
+        "product": str(m["product_id"]),
+        "type": m["type"],
+        "quantity": m["quantity"],
+        "stock_after": m["stock_after"],
+        "reason": m["reason"],
+        "created_by": str(m["created_by"]),
+        "created_at": _iso(m.get("created_at")),
+    }
 

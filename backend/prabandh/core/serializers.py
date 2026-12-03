@@ -43,3 +43,14 @@ class RegisterSerializer(serializers.Serializer):
 class LoginSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(min_length=8, max_length=128, write_only=True)
+    
+
+class StockMovementsSerializer(serializers.Serializer):
+    type = serializers.ChoiceField(choices=["in", "out", "adjust"])
+    quantity = serializers.IntegerField(min_value=0)
+    reason = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    
+    def validate(self, data):
+        if data["type"] in ("in", "out") and data["quantity"] < 1:
+            raise serializers.ValidationError({"quantity": ["Must be at least 1 for in/out"]})
+        return data

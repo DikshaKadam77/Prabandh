@@ -444,3 +444,201 @@ class PermissionTests(ApiTestCase):
         # the acme OWNER has no role in "other", so they are an outsider there
         self.log_in_as(self.owner)
         self.assertEqual(self.c.get(f"/api/tenants/{other}/stores/").status_code, 404)
+
+
+# =====================  STAGE 8: stock movements and alerts  =====================
+
+class StockTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.t = self.make_tenant("acme")                  # logged in as owner
+        self.store = self.make_store(self.t, "Mart", "grocery")
+        self.pid = self.post_product(self.t, self.store, stock=10, attributes=GROCERY_OK).json()["id"]
+        self.url = f"/api/tenants/{self.t}/products/{self.pid}/stock/"
+        self.product_url = f"/api/tenants/{self.t}/products/{self.pid}/"
+
+    def move(self, **body):
+        return self.c.post(self.url, body, format="json")
+
+    def stock_now(self):
+        return self.c.get(self.product_url).json()["stock"]
+
+    def test_stock_in_adds(self):
+        r = self.move(type="in", quantity=5, reason="delivery")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["stock_after"], 15)
+        self.assertEqual(self.stock_now(), 15)
+
+    def test_stock_out_subtracts(self):
+        r = self.move(type="out", quantity=3, reason="sold")
+        self.assertEqual((r.status_code, r.json()["stock_after"]), (201, 7))
+        self.assertEqual(self.stock_now(), 7)
+
+    def test_cannot_take_out_more_than_you_have(self):
+        r = self.move(type="out", quantity=11)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.stock_now(), 10)                                  # unchanged
+        self.assertEqual(self.db.stock_movements.count_documents({}), 0)        # nothing recorded
+
+    def test_can_take_out_exactly_everything(self):
+        self.assertEqual(self.move(type="out", quantity=10).status_code, 201)
+        self.assertEqual(self.stock_now(), 0)
+        self.assertEqual(self.move(type="out", quantity=1).status_code, 409)    # now empty
+
+    def test_adjust_sets_the_number_after_a_recount(self):
+        self.assertEqual(self.move(type="adjust", quantity=25, reason="recount").json()["stock_after"], 25)
+        self.assertEqual(self.stock_now(), 25)
+        self.assertEqual(self.move(type="adjust", quantity=0).status_code, 201)   # empty shelf is fine
+        self.assertEqual(self.stock_now(), 0)
+
+    def test_bad_input_is_rejected(self):
+        self.assertEqual(self.move(type="in", quantity=0).status_code, 400)
+        self.assertEqual(self.move(type="out", quantity=0).status_code, 400)
+        self.assertEqual(self.move(type="in", quantity=-4).status_code, 400)
+        self.assertEqual(self.move(type="steal", quantity=1).status_code, 400)
+        self.assertEqual(self.move(quantity=1).status_code, 400)
+        self.assertEqual(self.move(type="in").status_code, 400)
+        self.assertEqual(self.move(type="in", quantity="abc").status_code, 400)
+        self.assertEqual(self.stock_now(), 10)
+
+    def test_movement_remembers_who_and_why(self):
+        self.move(type="out", quantity=2, reason="damaged in transit")
+        saved = self.db.stock_movements.find_one({})
+        owner = self.db.users.find_one({"email": "acme@example.com"})
+        self.assertEqual(saved["created_by"], owner["_id"])
+        self.assertEqual(saved["reason"], "damaged in transit")
+        self.assertEqual(saved["type"], "out")
+
+    def test_history_is_newest_first_and_paged(self):
+        for n in (1, 2, 3):
+            self.move(type="in", quantity=n)
+        data = self.c.get(self.url).json()
+        self.assertEqual(data["total"], 3)
+        self.assertEqual([m["quantity"] for m in data["results"]], [3, 2, 1])
+        page = self.c.get(self.url + "?limit=2&offset=2").json()
+        self.assertEqual([m["quantity"] for m in page["results"]], [1])
+
+    def test_history_only_shows_this_product(self):
+        other = self.post_product(self.t, self.store, sku="OTHER", attributes=GROCERY_OK).json()["id"]
+        self.c.post(f"/api/tenants/{self.t}/products/{other}/stock/", {"type": "in", "quantity": 9}, format="json")
+        self.move(type="in", quantity=1)
+        self.assertEqual(self.c.get(self.url).json()["total"], 1)
+
+    def test_unknown_product_is_404(self):
+        bad = f"/api/tenants/{self.t}/products/hello/stock/"
+        self.assertEqual(self.c.post(bad, {"type": "in", "quantity": 1}, format="json").status_code, 404)
+        self.assertEqual(self.c.get(bad).status_code, 404)
+
+    def test_roles(self):
+        staff = self.add_member(self.t, "staff@example.com", "staff")
+        manager = self.add_member(self.t, "manager@example.com", "manager")
+        self.log_in_as(staff)
+        self.assertEqual(self.c.get(self.url).status_code, 200)                 # staff may read history
+        self.assertEqual(self.move(type="in", quantity=1).status_code, 403)     # but not change stock
+        self.log_in_as(manager)
+        self.assertEqual(self.move(type="in", quantity=1).status_code, 201)
+
+    def test_other_tenant_cannot_touch_stock(self):
+        self.make_tenant("other")                           # now logged in as an outsider
+        self.assertEqual(self.move(type="in", quantity=1).status_code, 404)
+        self.assertEqual(self.c.get(self.url).status_code, 404)
+        self.act_as(self.t)
+        self.assertEqual(self.stock_now(), 10)
+
+    def test_needs_login(self):
+        self.log_out()
+        self.assertEqual(self.move(type="in", quantity=1).status_code, 401)
+        self.assertEqual(self.c.get(self.url).status_code, 401)
+
+
+class AlertTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.t = self.make_tenant("acme")
+        self.mart = self.make_store(self.t, "Mart", "grocery")
+        self.fashion = self.make_store(self.t, "Fashion", "apparel")
+        self.low_url = f"/api/tenants/{self.t}/alerts/low-stock/"
+        self.exp_url = f"/api/tenants/{self.t}/alerts/expiring/"
+
+    def grocery(self, sku, stock=10, days_from_today=None):
+        attrs = {"unit": "kg", "expiry_date": "2099-01-01"}
+        if days_from_today is not None:
+            when = datetime.now(timezone.utc).date() + timedelta(days=days_from_today)
+            attrs["expiry_date"] = when.isoformat()
+        r = self.post_product(self.t, self.mart, name=sku, sku=sku, stock=stock, attributes=attrs)
+        self.assertEqual(r.status_code, 201, r.content)
+
+    # ---------- low stock ----------
+    def test_low_stock_default_threshold_and_order(self):
+        for sku, stock in [("a", 50), ("b", 5), ("c", 0), ("d", 6), ("e", 3)]:
+            self.grocery(sku, stock=stock)
+        data = self.c.get(self.low_url).json()
+        self.assertEqual(data["threshold"], 5)
+        self.assertEqual([p["stock"] for p in data["results"]], [0, 3, 5])      # emptiest first
+        self.assertEqual(data["total"], 3)
+
+    def test_low_stock_custom_threshold(self):
+        for sku, stock in [("a", 50), ("b", 5), ("c", 0)]:
+            self.grocery(sku, stock=stock)
+        self.assertEqual(self.c.get(self.low_url + "?threshold=0").json()["total"], 1)
+        self.assertEqual(self.c.get(self.low_url + "?threshold=100").json()["total"], 3)
+        self.assertEqual(self.c.get(self.low_url + "?threshold=abc").status_code, 400)
+
+    def test_low_stock_store_filter_covers_all_store_types(self):
+        self.grocery("g1", stock=1)
+        self.post_product(self.t, self.fashion, name="Kurta", sku="K1", stock=2, attributes=KURTA_OK)
+        self.assertEqual(self.c.get(self.low_url).json()["total"], 2)           # both shop types
+        self.assertEqual(self.c.get(self.low_url + f"?store={self.fashion}").json()["total"], 1)
+        self.assertEqual(self.c.get(self.low_url + "?store=hello").status_code, 404)
+
+    def test_stock_movement_changes_the_alert(self):
+        self.grocery("g1", stock=20)
+        self.assertEqual(self.c.get(self.low_url).json()["total"], 0)
+        pid = self.c.get(f"/api/tenants/{self.t}/products/").json()["results"][0]["id"]
+        self.c.post(f"/api/tenants/{self.t}/products/{pid}/stock/", {"type": "out", "quantity": 18}, format="json")
+        self.assertEqual(self.c.get(self.low_url).json()["total"], 1)
+
+    # ---------- expiring ----------
+    def test_expiring_default_30_days_includes_already_expired(self):
+        self.grocery("expired", days_from_today=-1)
+        self.grocery("soon", days_from_today=10)
+        self.grocery("later", days_from_today=100)
+        data = self.c.get(self.exp_url).json()
+        self.assertEqual([p["name"] for p in data["results"]], ["expired", "soon"])   # earliest first
+        self.assertEqual(data["total"], 2)
+        self.assertLess(data["today"], data["until"])
+
+    def test_expiring_days_setting(self):
+        self.grocery("expired", days_from_today=-1)
+        self.grocery("soon", days_from_today=10)
+        self.grocery("later", days_from_today=100)
+        self.assertEqual(self.c.get(self.exp_url + "?days=0").json()["total"], 1)
+        self.assertEqual(self.c.get(self.exp_url + "?days=365").json()["total"], 3)
+        self.assertEqual(self.c.get(self.exp_url + "?days=abc").status_code, 400)
+
+    def test_products_without_expiry_are_never_listed(self):
+        self.post_product(self.t, self.fashion, name="Kurta", sku="K1", attributes=KURTA_OK)
+        self.assertEqual(self.c.get(self.exp_url + "?days=3650").json()["total"], 0)
+
+    def test_expiring_store_filter(self):
+        self.grocery("soon", days_from_today=5)
+        self.assertEqual(self.c.get(self.exp_url + f"?store={self.mart}").json()["total"], 1)
+        self.assertEqual(self.c.get(self.exp_url + f"?store={self.fashion}").json()["total"], 0)
+
+    # ---------- security ----------
+    def test_alerts_never_leak_across_tenants_and_need_login(self):
+        self.grocery("mine", stock=0, days_from_today=-5)
+        other = self.make_tenant("other")                   # outsider, logged in
+        for url in (self.low_url, self.exp_url):
+            self.assertEqual(self.c.get(url).status_code, 404)                  # not a member of acme
+        for name in ("low-stock", "expiring"):                                  # their own lists are empty
+            self.assertEqual(self.c.get(f"/api/tenants/{other}/alerts/{name}/").json()["total"], 0, name)
+        self.log_out()
+        for url in (self.low_url, self.exp_url):
+            self.assertEqual(self.c.get(url).status_code, 401)
+
+    def test_staff_can_read_alerts(self):
+        staff = self.add_member(self.t, "staff@example.com", "staff")
+        self.log_in_as(staff)
+        self.assertEqual(self.c.get(self.low_url).status_code, 200)
+        self.assertEqual(self.c.get(self.exp_url).status_code, 200)
