@@ -13,6 +13,11 @@ class StoreTypeSerializer(serializers.Serializer):
     label = serializers.CharField(max_length=80)
     fields = serializers.ListField(child=serializers.DictField())
     
+    def validate_fields(self, value):
+        errors = validate_schema_definition(value)
+        if errors:
+            raise serializers.ValidationError(errors)
+        return value
 
 class StoreSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=120)
@@ -20,11 +25,6 @@ class StoreSerializer(serializers.Serializer):
     city = serializers.CharField(max_length=80, required=False, allow_blank=True, default="")
     address = serializers.CharField(max_length=250, required=False, allow_blank=True, default="")
 
-    def validate_fields(self, value):
-        errors = validate_schema_definition(value)
-        if errors:
-            raise serializers.ValidationError(errors)
-        return value
     
 class ProductSerializer(serializers.Serializer):
     store = serializers.CharField()
@@ -34,4 +34,12 @@ class ProductSerializer(serializers.Serializer):
     stock = serializers.IntegerField(min_value=0, default=0)
     attributes = serializers.DictField(default=dict)
     
+
+class RegisterSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=120)
+    email =serializers.EmailField()
+    password=serializers.CharField(min_length=8, max_length=128, write_only=True)
     
+class LoginSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    password = serializers.CharField(min_length=8, max_length=128, write_only=True)

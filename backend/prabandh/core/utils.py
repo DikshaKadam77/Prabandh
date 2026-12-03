@@ -9,6 +9,10 @@ class Conflict(APIException):
     default_detail = "That already exists."
     default_code = "conflict"
 
+class Unauthorized(APIException):
+    status_code = 401
+    default_detail = "Unauthorized."
+    default_code = "unauthorized"
 
 def present_tenant(d):
     return {
@@ -44,6 +48,13 @@ def present_store(d):
         "created_at": d["created_at"].isoformat(),
     }
     
+def present_user(user):
+    return {
+        "id": str(user["_id"]),
+        "name": user["name"],
+        "email": user["email"],
+    }
+    
 def paise_to_rupees(price):
     return f"{price//100}.{price%100:02d}"
 
@@ -59,3 +70,5 @@ def present_product(d):
         "created_at": d["created_at"].isoformat(),
         "updated_at": d["updated_at"].isoformat(),
     }
+
+

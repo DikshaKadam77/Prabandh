@@ -13,7 +13,7 @@ MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "prabandh")
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-n)(r6k&kc0@ehz*hw4k^xz#@nx%q$a__s%lxrrx5ui%vy)&!-^'
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-insecure-key")
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -127,8 +127,8 @@ MAILERS = {
 CORS_ALLOWED_ORIGINS = ["http://localhost:5173", "http://localhost:3000"]
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": [],
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    "DEFAULT_AUTHENTICATION_CLASSES": ["core.authentication.JWTAuthentication"],
+    "DEFAULT_PERMISSION_CLASSES": ["core.permissions.IsLoggedIn"],
     "UNAUTHENTICATED_USER": None,
     "DEFAULT_RENDERER_CLASSES": [
     "rest_framework.renderers.JSONRenderer",

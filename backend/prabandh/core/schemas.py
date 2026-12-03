@@ -14,7 +14,7 @@ def validate_schema_definition(fields):
     errors, seen = [], set()
     if not isinstance(fields, list) or not fields:
         return ["fields must be a non-empty list."]
-
+    
     for i, f in enumerate(fields):
         where = f"fields[{i}]"
         if not isinstance(f, dict):

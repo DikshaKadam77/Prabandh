@@ -1,15 +1,20 @@
 from datetime import datetime, timezone
 
+from rest_framework.permissions import AllowAny
+from .permissions import TenantRolePermission 
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 import re
+from .auth import hash_password, make_token, verify_password
 from . import mongo
 from .schemas import coerce_query_value, normalize_schema, validate_attributes
 
 from .serializers import (
+    RegisterSerializer,
+    LoginSerializer,
     ProductSerializer,
     StoreSerializer, 
     StoreTypeSerializer,
@@ -21,7 +26,9 @@ from .utils import (
     present_store_type, 
     present_tenant,
     to_oid,
-    present_product
+    present_product,
+    present_user,
+    Unauthorized,
 )
 
 
@@ -71,6 +78,7 @@ def get_page_params(request):
     return limit, offset
 
 class HealthView(APIView):
+    permission_classes = [AllowAny]
     def get(self, request):
         try:
             mongo.get_db().command("ping")
@@ -84,28 +92,37 @@ class HealthView(APIView):
 
 class TenantListView(APIView):
     def get(self, request):
-        docs = mongo.get_db().tenants.find().sort("name", 1)
+        db = mongo.get_db()
+        ids = [m["tenant_id"] for m in db.memberships.find({"user_id": request.user["_id"]})]
+        docs = db.tenants.find({"_id": {"$in": ids}}).sort("name", 1)
         return Response([present_tenant(d) for d in docs])
 
     def post(self, request):
         s = TenantSerializer(data=request.data)
         s.is_valid(raise_exception=True)
+        db = mongo.get_db()
         doc = {**s.validated_data, "created_at": now()}
         try:
-            doc["_id"] = mongo.get_db().tenants.insert_one(doc).inserted_id
+            doc["_id"] = db.tenants.insert_one(doc).inserted_id
         except DuplicateKeyError:
             raise Conflict("A tenant with this slug already exists.") from None
+        db.memberships.insert_one({
+            "user_id": request.user["_id"],
+            "tenant_id": doc["_id"],
+            "role": "owner",
+            "created_at": now(),
+        })
         return Response(present_tenant(doc), status=201)
 
-
 class TenantDetailView(APIView):
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug):
         return Response(present_tenant(get_tenant(slug)))
 
 
 class StoreTypeListView(APIView):
     """Built-in types + this tenant's own custom types."""
-
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug):
         tenant = get_tenant(slug)
         docs = mongo.get_db().store_types.find(
@@ -136,6 +153,7 @@ class StoreTypeListView(APIView):
 #  Store list 
 
 class StoreListView(APIView):
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug):
         tenant = get_tenant(slug)
         docs = mongo.get_db().stores.find({"tenant_id": tenant["_id"]}).sort("name", 1)
@@ -159,6 +177,7 @@ class StoreListView(APIView):
     
     
 class StoreDetailView(APIView):
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug, store_id):
         tenant = get_tenant(slug)
         return Response(present_store(get_store(tenant, store_id)))
@@ -167,17 +186,14 @@ class StoreDetailView(APIView):
         tenant = get_tenant(slug)
         store = get_store(tenant, store_id)
         db = mongo.get_db()
-        if db.products.count_documents(
-            {"tenant_id": tenant["_id"], "store_type": store["_id"]}, limit=1
-            
-        ):
+        if db.products.count_documents({"tenant_id": tenant["_id"], "store_id": store["_id"]}, limit=1):
             raise Conflict("This store still has products. Delete them first.")
         db.stores.delete_one({"_id": store["_id"]})
         return Response(status=204)
     
     
 class ProductListView(APIView):
-    
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug):
         tenant = get_tenant(slug)
         query = {"tenant_id": tenant["_id"]}
@@ -250,6 +266,7 @@ class ProductListView(APIView):
         return Response(present_product(doc), status=201)
     
 class ProductDetailView(APIView):
+    permission_classes = [TenantRolePermission]
     def get(self, request, slug, product_id):
         tenant = get_tenant(slug)
         return Response(present_product(get_product(tenant, product_id)))
@@ -292,3 +309,43 @@ class ProductDetailView(APIView):
         product = get_product(tenant, product_id)
         mongo.get_db().products.delete_one({"_id": product["_id"]})
         return Response(status=204)
+    
+class RegisterView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        s = RegisterSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        doc = {
+            "name": d["name"],
+            "email": d["email"].lower(),
+            "password_hash": hash_password(d["password"]),
+            "created_at": now(),
+        }
+        try:
+            result = mongo.get_db().users.insert_one(doc)
+        except DuplicateKeyError:
+            raise Conflict("That email is already registered.") from None
+        doc["_id"] = result.inserted_id
+        return Response({"user": present_user(doc), "token": make_token(doc["_id"])}, status=201)
+
+
+class LoginView(APIView):
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        s = LoginSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        user = mongo.get_db().users.find_one({"email": d["email"].lower()})
+        if user is None or not verify_password(d["password"], user["password_hash"]):
+            raise Unauthorized("Invalid email or password.")
+        return Response({"user": present_user(user), "token": make_token(user["_id"])})
+
+# test
+class MeView(APIView):
+    def get(self, request):
+        if request.user is None:
+            raise Unauthorized()
+        return Response(present_user(request.user))

@@ -30,3 +30,5 @@ def ensure_indexes(db=None):
     db.products.create_index(
         [("tenant_id", ASCENDING), ("store_id", ASCENDING)]
     )
+    db.users.create_index([("email", ASCENDING)], unique=True)
+    db.memberships.create_index([("user_id", ASCENDING), ("tenant_id", ASCENDING)], unique=True)
