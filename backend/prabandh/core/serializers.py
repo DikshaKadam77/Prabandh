@@ -32,6 +32,7 @@ class ProductSerializer(serializers.Serializer):
     sku = serializers.CharField(max_length=60)
     price = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0)
     stock = serializers.IntegerField(min_value=0, default=0)
+    gst_rate = serializers.ChoiceField(choices=[0, 5, 12, 18, 28], default=0)
     attributes = serializers.DictField(default=dict)
     
 
@@ -54,3 +55,25 @@ class StockMovementsSerializer(serializers.Serializer):
         if data["type"] in ("in", "out") and data["quantity"] < 1:
             raise serializers.ValidationError({"quantity": ["Must be at least 1 for in/out"]})
         return data
+    
+class SaleItemSerializer(serializers.Serializer):
+    product = serializers.CharField()
+    quantity = serializers.IntegerField(min_value=1, max_value=100000)
+    
+class SaleSerializer(serializers.Serializer):
+    store = serializers.CharField()
+    items = SaleItemSerializer(many=True, allow_empty=False)
+    payment_method = serializers.ChoiceField(choices=["cash", "upi", "card"])
+    customer_name = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    
+    def validate_items(self, items):
+        seen = set()
+        for item in items:
+            if item["product"] in seen:
+                raise serializers.ValidationError("Each product can appear only once. Add up the quantities instead.")
+            seen.add(item["product"])
+        return items
+    
+
+class SaleCancelSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")

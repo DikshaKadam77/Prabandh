@@ -34,3 +34,7 @@ def ensure_indexes(db=None):
     db.memberships.create_index([("user_id", ASCENDING), ("tenant_id", ASCENDING)], unique=True)
     
     db.stock_movements.create_index([("tenant_id", ASCENDING), ("product_id", ASCENDING), ("created_at", DESCENDING)])
+    
+    db.sales.create_index([("tenant_id", ASCENDING), ("invoice_no", ASCENDING)], unique=True)
+    
+    db.sales.create_index([("tenant_id", ASCENDING), ("created_at", DESCENDING)])

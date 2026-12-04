@@ -642,3 +642,328 @@ class AlertTests(ApiTestCase):
         self.log_in_as(staff)
         self.assertEqual(self.c.get(self.low_url).status_code, 200)
         self.assertEqual(self.c.get(self.exp_url).status_code, 200)
+
+
+# =====================  STAGE 9: GST, sales and billing  =====================
+
+class BillingMathTests(SimpleTestCase):
+    """Pure arithmetic. No database, no login."""
+
+    def test_gst_is_taken_out_of_the_price_not_added_on_top(self):
+        from core.billing import line_amounts
+        a = line_amounts(10500, 1, 5)                  # Rs 105 at 5%
+        self.assertEqual((a["line_total"], a["gst"], a["taxable"]), (10500, 500, 10000))
+
+    def test_quantity_multiplies_the_price(self):
+        from core.billing import line_amounts
+        a = line_amounts(8950, 2, 5)                   # 2 x Rs 89.50
+        self.assertEqual((a["line_total"], a["gst"], a["taxable"]), (17900, 852, 17048))
+
+    def test_zero_rate_means_no_tax(self):
+        from core.billing import line_amounts
+        a = line_amounts(5000, 3, 0)
+        self.assertEqual((a["gst"], a["taxable"], a["line_total"]), (0, 15000, 15000))
+
+    def test_cgst_and_sgst_always_add_up_to_gst(self):
+        from core.billing import line_amounts
+        for price in range(1, 3000, 37):
+            for rate in (0, 5, 12, 18, 28):
+                a = line_amounts(price, 3, rate)
+                self.assertEqual(a["cgst"] + a["sgst"], a["gst"])
+                self.assertEqual(a["taxable"] + a["gst"], a["line_total"])
+
+    def test_odd_paisa_goes_to_sgst(self):
+        from core.billing import line_amounts
+        a = line_amounts(10000, 1, 18)                 # gst 1525 -> cgst 762, sgst 763
+        self.assertEqual((a["gst"], a["cgst"], a["sgst"]), (1525, 762, 763))
+
+    def test_rounds_to_nearest_paisa(self):
+        from core.billing import gst_inside
+        self.assertEqual(gst_inside(100, 5), 5)        # 4.76 -> 5
+        self.assertEqual(gst_inside(0, 18), 0)
+
+    def test_invoice_totals_add_up_the_lines(self):
+        from core.billing import invoice_totals, line_amounts
+        t = invoice_totals([line_amounts(8950, 2, 5), line_amounts(10500, 1, 5)])
+        self.assertEqual(t, {"total": 28400, "gst_total": 1352, "taxable_total": 27048})
+
+
+class GstProductTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.t = self.make_tenant("acme")
+        self.store = self.make_store(self.t, "Mart", "grocery")
+
+    def test_gst_rate_is_saved_and_defaults_to_zero(self):
+        r = self.post_product(self.t, self.store, sku="A", attributes=GROCERY_OK, gst_rate=18)
+        self.assertEqual((r.status_code, r.json()["gst_rate"]), (201, 18))
+        r = self.post_product(self.t, self.store, sku="B", attributes=GROCERY_OK)
+        self.assertEqual(r.json()["gst_rate"], 0)
+
+    def test_only_real_gst_slabs_are_allowed(self):
+        for bad in (7, -1, 100, "abc"):
+            r = self.post_product(self.t, self.store, sku="X", attributes=GROCERY_OK, gst_rate=bad)
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_gst_rate_can_be_changed_and_survives_other_edits(self):
+        pid = self.post_product(self.t, self.store, attributes=GROCERY_OK, gst_rate=5).json()["id"]
+        url = f"/api/tenants/{self.t}/products/{pid}/"
+        self.assertEqual(self.c.patch(url, {"gst_rate": 12}, format="json").json()["gst_rate"], 12)
+        self.assertEqual(self.c.patch(url, {"stock": 3}, format="json").json()["gst_rate"], 12)
+
+
+class SaleTestCase(ApiTestCase):
+    """Shared set-up: one tenant, two shops, three products and a cashier."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.make_tenant("acme")
+        self.mart = self.make_store(self.t, "Mart", "grocery")
+        self.fashion = self.make_store(self.t, "Fashion", "apparel")
+        self.rice = self.post_product(self.t, self.mart, name="Rice", sku="R", price="89.50", stock=10,
+                                      gst_rate=5, attributes=GROCERY_OK).json()["id"]
+        self.oil = self.post_product(self.t, self.mart, name="Oil", sku="O", price="105", stock=4,
+                                     gst_rate=5, attributes=GROCERY_OK).json()["id"]
+        self.kurta = self.post_product(self.t, self.fashion, name="Kurta", sku="K", price="799", stock=3,
+                                       gst_rate=12, attributes=KURTA_OK).json()["id"]
+        self.cashier = self.add_member(self.t, "cashier@example.com", "staff")
+        self.manager = self.add_member(self.t, "manager@example.com", "manager")
+        self.owner = self.tokens["acme@example.com"]
+        self.url = f"/api/tenants/{self.t}/sales/"
+
+    def sell(self, items=None, **extra):
+        body = {"store": self.mart, "payment_method": "upi", "customer_name": "Asha",
+                "items": items if items is not None else
+                [{"product": self.rice, "quantity": 2}, {"product": self.oil, "quantity": 1}]}
+        body.update(extra)
+        return self.c.post(self.url, body, format="json")
+
+    def stock(self, pid):
+        return self.c.get(f"/api/tenants/{self.t}/products/{pid}/").json()["stock"]
+
+
+class SaleTests(SaleTestCase):
+    def test_a_sale_gets_correct_totals_and_an_invoice_number(self):
+        self.log_in_as(self.cashier)
+        r = self.sell()
+        self.assertEqual(r.status_code, 201, r.content)
+        sale = r.json()
+        self.assertEqual(sale["invoice_no"], "INV-000001")
+        self.assertEqual((sale["total"], sale["gst_total"], sale["taxable_total"]), ("284.00", "13.52", "270.48"))
+        self.assertEqual(sale["status"], "completed")
+        rice = sale["items"][0]
+        self.assertEqual((rice["name"], rice["unit_price"], rice["quantity"], rice["line_total"]),
+                         ("Rice", "89.50", 2, "179.00"))
+        self.assertEqual((rice["gst"], rice["cgst"], rice["sgst"], rice["taxable"]),
+                         ("8.52", "4.26", "4.26", "170.48"))
+
+    def test_stock_goes_down_and_history_names_the_invoice(self):
+        self.log_in_as(self.cashier)
+        self.sell()
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (8, 3))
+        moves = list(self.db.stock_movements.find({"invoice_no": "INV-000001"}))
+        self.assertEqual(len(moves), 2)
+        self.assertTrue(all(m["type"] == "out" and m["reason"] == "sale" for m in moves))
+        cashier = self.db.users.find_one({"email": "cashier@example.com"})
+        self.assertEqual(self.db.sales.find_one({})["created_by"], cashier["_id"])
+
+    def test_the_price_always_comes_from_the_server(self):
+        self.log_in_as(self.cashier)
+        r = self.sell(items=[{"product": self.rice, "quantity": 1, "price": "0.01", "unit_price": "0.01"}])
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["items"][0]["unit_price"], "89.50")
+        self.assertEqual(r.json()["total"], "89.50")
+
+    def test_invoice_keeps_the_old_price_after_the_product_changes(self):
+        self.log_in_as(self.cashier)
+        sale_id = self.sell().json()["id"]
+        self.log_in_as(self.manager)
+        self.c.patch(f"/api/tenants/{self.t}/products/{self.rice}/", {"price": "500", "name": "Gold Rice"}, format="json")
+        again = self.c.get(f"{self.url}{sale_id}/").json()
+        self.assertEqual(again["total"], "284.00")
+        self.assertEqual(again["items"][0]["name"], "Rice")
+        self.assertEqual(again["items"][0]["unit_price"], "89.50")
+
+    def test_invoice_numbers_count_up_and_each_tenant_has_its_own(self):
+        self.log_in_as(self.cashier)
+        self.assertEqual(self.sell().json()["invoice_no"], "INV-000001")
+        self.assertEqual(self.sell(items=[{"product": self.rice, "quantity": 1}]).json()["invoice_no"], "INV-000002")
+        other = self.make_tenant("other")                         # logged in as other's owner
+        shop = self.make_store(other, "Shop", "grocery")
+        pid = self.post_product(other, shop, stock=5, attributes=GROCERY_OK).json()["id"]
+        r = self.c.post(f"/api/tenants/{other}/sales/", {"store": shop, "payment_method": "cash",
+                        "items": [{"product": pid, "quantity": 1}]}, format="json")
+        self.assertEqual(r.json()["invoice_no"], "INV-000001")
+
+    def test_not_enough_stock_changes_nothing_and_burns_no_invoice_number(self):
+        self.log_in_as(self.cashier)
+        r = self.sell(items=[{"product": self.rice, "quantity": 3}, {"product": self.oil, "quantity": 99}])
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("Oil", r.json()["detail"])
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (10, 4))      # rice was given back
+        self.assertEqual(self.db.sales.count_documents({}), 0)
+        self.assertEqual(self.sell().json()["invoice_no"], "INV-000001")              # no gap
+
+    def test_can_sell_exactly_what_is_left(self):
+        self.log_in_as(self.cashier)
+        self.assertEqual(self.sell(items=[{"product": self.oil, "quantity": 4}]).status_code, 201)
+        self.assertEqual(self.stock(self.oil), 0)
+        self.assertEqual(self.sell(items=[{"product": self.oil, "quantity": 1}]).status_code, 409)
+
+    def test_cannot_sell_a_product_from_another_shop_or_tenant(self):
+        self.log_in_as(self.cashier)
+        self.assertEqual(self.sell(items=[{"product": self.kurta, "quantity": 1}]).status_code, 400)  # kurta is in Fashion
+        self.assertEqual(self.stock(self.kurta), 3)
+        self.assertEqual(self.sell(items=[{"product": "hello", "quantity": 1}]).status_code, 400)
+        self.assertEqual(self.sell(items=[{"product": "6b128385830e981275616010", "quantity": 1}]).status_code, 400)
+        other = self.make_tenant("other")
+        theirs = self.make_store(other, "Shop", "grocery")
+        self.act_as(self.t)
+        self.assertEqual(self.sell(store=theirs).status_code, 400)                    # not our shop
+        self.assertEqual(self.sell(store="hello").status_code, 400)
+
+    def test_bad_requests_are_rejected_and_touch_nothing(self):
+        self.log_in_as(self.cashier)
+        bad = [
+            {"items": []},
+            {"items": [{"product": self.rice, "quantity": 0}]},
+            {"items": [{"product": self.rice, "quantity": -2}]},
+            {"items": [{"product": self.rice, "quantity": "x"}]},
+            {"items": [{"product": self.rice, "quantity": 1}, {"product": self.rice, "quantity": 2}]},
+            {"payment_method": "bitcoin"},
+        ]
+        for change in bad:
+            self.assertEqual(self.sell(**change).status_code, 400, change)
+        self.assertEqual(self.c.post(self.url, {}, format="json").status_code, 400)
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (10, 4))
+        self.assertEqual(self.db.sales.count_documents({}), 0)
+
+    def test_old_products_without_a_gst_rate_are_treated_as_zero_percent(self):
+        from bson import ObjectId
+        self.db.products.update_one({"_id": ObjectId(self.oil)}, {"$unset": {"gst_rate": ""}})
+        self.log_in_as(self.cashier)
+        r = self.sell(items=[{"product": self.oil, "quantity": 1}])
+        self.assertEqual((r.status_code, r.json()["gst_total"], r.json()["total"]), (201, "0.00", "105.00"))
+
+    def test_sales_in_the_apparel_shop_use_its_own_gst_rate(self):
+        self.log_in_as(self.cashier)
+        r = self.sell(store=self.fashion, items=[{"product": self.kurta, "quantity": 1}])
+        self.assertEqual((r.json()["total"], r.json()["gst_total"], r.json()["taxable_total"]),
+                         ("799.00", "85.61", "713.39"))
+
+    def test_roles(self):
+        self.log_in_as(self.cashier)
+        self.assertEqual(self.sell().status_code, 201)                                 # cashier may sell
+        self.assertEqual(self.post_product(self.t, self.mart, sku="NEW", attributes=GROCERY_OK).status_code, 403)
+        self.assertEqual(self.c.get(self.url).status_code, 200)                        # and read bills
+        self.log_in_as(self.manager)
+        self.assertEqual(self.sell(items=[{"product": self.rice, "quantity": 1}]).status_code, 201)
+
+    def test_outsiders_and_anonymous_visitors_are_blocked(self):
+        self.log_in_as(self.cashier)
+        sale_id = self.sell().json()["id"]
+        self.make_tenant("other")                                                      # outsider
+        self.assertEqual(self.c.get(self.url).status_code, 404)
+        self.assertEqual(self.c.get(f"{self.url}{sale_id}/").status_code, 404)
+        self.assertEqual(self.sell().status_code, 404)
+        self.log_out()
+        self.assertEqual(self.c.get(self.url).status_code, 401)
+        self.assertEqual(self.sell().status_code, 401)
+        self.assertEqual(self.c.get(f"{self.url}{sale_id}/").status_code, 401)
+
+    def test_other_tenants_cannot_see_these_sales(self):
+        self.log_in_as(self.cashier)
+        self.sell()
+        other = self.make_tenant("other")
+        self.assertEqual(self.c.get(f"/api/tenants/{other}/sales/").json()["total"], 0)
+        self.assertEqual(self.c.get(f"/api/tenants/{other}/sales/hello/").status_code, 404)
+
+    def test_list_is_newest_first_paged_and_filterable(self):
+        self.log_in_as(self.cashier)
+        self.sell(items=[{"product": self.rice, "quantity": 1}])
+        self.sell(items=[{"product": self.rice, "quantity": 2}])
+        self.sell(store=self.fashion, items=[{"product": self.kurta, "quantity": 1}])
+        data = self.c.get(self.url).json()
+        self.assertEqual(data["total"], 3)
+        self.assertEqual([s["invoice_no"] for s in data["results"]], ["INV-000003", "INV-000002", "INV-000001"])
+        self.assertEqual(len(self.c.get(self.url + "?limit=2").json()["results"]), 2)
+        self.assertEqual(self.c.get(self.url + "?limit=2&offset=2").json()["results"][0]["invoice_no"], "INV-000001")
+        self.assertEqual(self.c.get(self.url + f"?store={self.fashion}").json()["total"], 1)
+        self.assertEqual(self.c.get(self.url + "?store=hello").status_code, 404)
+
+    def test_one_invoice_can_be_fetched_by_id(self):
+        self.log_in_as(self.cashier)
+        sale_id = self.sell().json()["id"]
+        r = self.c.get(f"{self.url}{sale_id}/")
+        self.assertEqual((r.status_code, r.json()["invoice_no"]), (200, "INV-000001"))
+        self.assertEqual(self.c.get(f"{self.url}hello/").status_code, 404)
+
+
+class CancelSaleTests(SaleTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log_in_as(self.cashier)
+        self.sale_id = self.sell().json()["id"]
+        self.cancel_url = f"{self.url}{self.sale_id}/cancel/"
+
+    def test_manager_can_cancel_and_stock_comes_back(self):
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (8, 3))
+        self.log_in_as(self.manager)
+        r = self.c.post(self.cancel_url, {"reason": "customer returned it"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["status"], r.json()["cancel_reason"]), ("cancelled", "customer returned it"))
+        self.assertIsNotNone(r.json()["cancelled_at"])
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (10, 4))
+
+    def test_cancelling_is_recorded_in_the_stock_history(self):
+        self.log_in_as(self.manager)
+        self.c.post(self.cancel_url, {}, format="json")
+        ins = list(self.db.stock_movements.find({"type": "in", "invoice_no": "INV-000001"}))
+        self.assertEqual(len(ins), 2)
+        self.assertTrue(all(m["reason"] == "cancelled INV-000001" for m in ins))
+
+    def test_a_sale_can_only_be_cancelled_once(self):
+        self.log_in_as(self.manager)
+        self.assertEqual(self.c.post(self.cancel_url, {}, format="json").status_code, 200)
+        self.assertEqual(self.c.post(self.cancel_url, {}, format="json").status_code, 409)
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (10, 4))      # not restored twice
+
+    def test_cashiers_cannot_cancel(self):
+        self.assertEqual(self.c.post(self.cancel_url, {}, format="json").status_code, 403)       # still the cashier
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (8, 3))
+        self.assertEqual(self.c.get(f"{self.url}{self.sale_id}/").json()["status"], "completed")
+
+    def test_outsiders_and_anonymous_visitors_cannot_cancel(self):
+        self.make_tenant("other")
+        self.assertEqual(self.c.post(self.cancel_url, {}, format="json").status_code, 404)
+        self.log_out()
+        self.assertEqual(self.c.post(self.cancel_url, {}, format="json").status_code, 401)
+        self.log_in_as(self.owner)                                                    # nothing changed meanwhile
+        self.assertEqual(self.c.get(f"{self.url}{self.sale_id}/").json()["status"], "completed")
+        self.assertEqual((self.stock(self.rice), self.stock(self.oil)), (8, 3))
+
+    def test_the_cancelled_invoice_stays_and_numbering_continues(self):
+        self.log_in_as(self.manager)
+        self.c.post(self.cancel_url, {}, format="json")
+        self.assertEqual(self.sell(items=[{"product": self.rice, "quantity": 1}]).json()["invoice_no"], "INV-000002")
+        self.assertEqual(self.db.sales.count_documents({}), 2)
+        self.assertEqual(self.c.get(self.url + "?status=cancelled").json()["total"], 1)
+        self.assertEqual(self.c.get(self.url + "?status=completed").json()["total"], 1)
+
+    def test_cancelling_one_sale_leaves_other_sales_alone(self):
+        self.log_in_as(self.manager)
+        second = self.sell(items=[{"product": self.rice, "quantity": 1}]).json()["id"]
+        self.c.post(self.cancel_url, {}, format="json")
+        self.assertEqual(self.c.get(f"{self.url}{second}/").json()["status"], "completed")
+        self.assertEqual(self.stock(self.rice), 9)                                     # 10 - 1 (second sale)
+
+    def test_cancel_still_works_if_a_product_was_deleted_meanwhile(self):
+        self.log_in_as(self.owner)
+        self.c.delete(f"/api/tenants/{self.t}/products/{self.oil}/")
+        r = self.c.post(self.cancel_url, {}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.stock(self.rice), 10)
+
+    def test_unknown_sale_is_404(self):
+        self.log_in_as(self.manager)
+        self.assertEqual(self.c.post(f"{self.url}hello/cancel/", {}, format="json").status_code, 404)

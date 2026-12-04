@@ -67,6 +67,7 @@ def present_product(d):
         "sku": d["sku"],
         "price": paise_to_rupees(d["price_paise"]),
         "stock": d["stock"],
+        "gst_rate": d.get("gst_rate", 0),
         "attributes": d.get("attributes", {}),
         "created_at": d["created_at"].isoformat(),
         "updated_at": d["updated_at"].isoformat(),
@@ -82,5 +83,40 @@ def present_movement(m):
         "reason": m["reason"],
         "created_by": str(m["created_by"]),
         "created_at": _iso(m.get("created_at")),
+    }
+    
+def present_sale_item(i):
+    return {
+        "product": str(i["product_id"]),
+        "name": i["name"],
+        "sku": i["sku"],
+        "unit_price": paise_to_rupees(i["unit_price_paise"]),
+        "quantity": i["quantity"],
+        "gst_rate": i["gst_rate"],
+        "taxable": paise_to_rupees(i["taxable_paise"]),
+        "cgst": paise_to_rupees(i["cgst_paise"]),
+        "sgst": paise_to_rupees(i["sgst_paise"]),
+        "gst": paise_to_rupees(i["gst_paise"]),
+        "line_total": paise_to_rupees(i["line_total_paise"]),
+    }
+
+
+def present_sale(s):
+    return {
+        "id": str(s["_id"]),
+        "invoice_no": s["invoice_no"],
+        "status": s["status"],
+        "store": str(s["store_id"]),
+        "store_name": s["store_name"],
+        "items": [present_sale_item(i) for i in s["items"]],
+        "payment_method": s["payment_method"],
+        "customer_name": s["customer_name"],
+        "taxable_total": paise_to_rupees(s["taxable_total_paise"]),
+        "gst_total": paise_to_rupees(s["gst_total_paise"]),
+        "total": paise_to_rupees(s["total_paise"]),
+        "created_by": str(s["created_by"]),
+        "created_at": _iso(s.get("created_at")),
+        "cancelled_at": _iso(s.get("cancelled_at")),
+        "cancel_reason": s.get("cancel_reason", ""),
     }
 

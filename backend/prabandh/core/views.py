@@ -7,7 +7,7 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .stock import apply_movement
-
+from .sales import cancel_sale, create_sale
 import re
 from .auth import hash_password, make_token, verify_password
 from . import mongo
@@ -21,6 +21,8 @@ from .serializers import (
     StoreSerializer, 
     StoreTypeSerializer,
     TenantSerializer,
+    SaleSerializer,
+    SaleCancelSerializer,
 )
 from .utils import (
     Conflict,
@@ -31,6 +33,7 @@ from .utils import (
     present_product,
     present_user,
     Unauthorized,
+    present_sale,
     present_movement,
 )
 
@@ -71,6 +74,16 @@ def get_product(tenant, product_id):
     if not product:
         raise NotFound("Product not found.")
     return product
+
+
+def get_sale(tenant, sale_id):
+    sale = mongo.get_db().sales.find_one(
+        {"_id": to_oid(sale_id, "Sale"), "tenant_id": tenant["_id"]}
+    )
+    if not sale:
+        raise NotFound("Sale not found.")
+    return sale
+
 
 def get_page_params(request):
     try:
@@ -263,6 +276,7 @@ class ProductListView(APIView):
             "sku": d["sku"], 
             "price_paise": rupees_to_paise(d["price"]),
             "stock": d["stock"],
+            "gst_rate": d["gst_rate"],
             "attributes": attrs,
             "created_at": now(),
             "updated_at": now(),
@@ -290,7 +304,7 @@ class ProductDetailView(APIView):
         d = s.validated_data
         
         changes = {}
-        for field in ("name", "sku", "stock"):
+        for field in ("name", "sku", "stock", "gst_rate"):
             if field in d:
                 changes[field] = d[field]
                 
@@ -438,3 +452,62 @@ class ExpiringView(APIView):
             "offset": offset,
             "results": [present_product(d) for d in docs],
         })
+        
+
+class SaleListView(APIView):
+    permission_classes = [TenantRolePermission]
+    role_needed = {"POST": "staff"}          # cashiers (staff) may create sales
+
+    def post(self, request, slug):
+        tenant = get_tenant(slug)
+        s = SaleSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+
+        try:
+            store = get_store(tenant, d["store"])
+        except NotFound:
+            raise ValidationError({"store": ["Store not found for this tenant."]}) from None
+
+        sale = create_sale(tenant, store, request.user, d["items"], d["payment_method"], d["customer_name"])
+        return Response(present_sale(sale), status=201)
+
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query = {"tenant_id": tenant["_id"]}
+        if request.query_params.get("store"):
+            store = get_store(tenant, request.query_params["store"])
+            query["store_id"] = store["_id"]
+        if request.query_params.get("status") in ("completed", "cancelled"):
+            query["status"] = request.query_params["status"]
+
+        limit, offset = get_page_params(request)
+        coll = mongo.get_db().sales
+        total = coll.count_documents(query)
+        docs = coll.find(query).sort([("created_at", -1), ("_id", -1)]).skip(offset).limit(limit)
+        return Response({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": [present_sale(d) for d in docs],
+        })
+
+
+class SaleDetailView(APIView):
+    permission_classes = [TenantRolePermission]
+
+    def get(self, request, slug, sale_id):
+        tenant = get_tenant(slug)
+        return Response(present_sale(get_sale(tenant, sale_id)))
+
+
+class SaleCancelView(APIView):
+    permission_classes = [TenantRolePermission]
+
+    def post(self, request, slug, sale_id):
+        tenant = get_tenant(slug)
+        sale = get_sale(tenant, sale_id)
+        s = SaleCancelSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        cancelled = cancel_sale(tenant, sale, request.user, s.validated_data["reason"])
+        return Response(present_sale(cancelled))

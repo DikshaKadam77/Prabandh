@@ -35,7 +35,8 @@ class TenantRolePermission(BasePermission):
         if membership is None:
             raise NotFound("Tenant not found.")
         
-        needed = ROLE_NEEDED.get(request.method, "owner")
+        
+        needed = getattr(view, "role_needed", {}).get(request.method) or ROLE_NEEDED.get(request.method, "owner")
         if ROLE_LEVEL[membership["role"]] < ROLE_LEVEL[needed]:
             raise PermissionDenied("Your role cannot do this.")
         return True
