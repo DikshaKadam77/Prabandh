@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from rest_framework.permissions import AllowAny
 from .permissions import TenantRolePermission 
@@ -7,7 +7,7 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .stock import apply_movement
-from .sales import cancel_sale, create_sale
+from .sales import IST, cancel_sale, create_sale
 import re
 from .auth import hash_password, make_token, verify_password
 from . import mongo
@@ -26,6 +26,7 @@ from .serializers import (
 )
 from .utils import (
     Conflict,
+    paise_to_rupees,
     present_store,
     present_store_type, 
     present_tenant,
@@ -92,6 +93,31 @@ def get_page_params(request):
     except ValueError:
         raise ValidationError({"detail": "limit and offset must be whole numbers."}) from None
     return limit, offset
+
+
+def get_date_range(request):
+    """?from=YYYY-MM-DD&to=YYYY-MM-DD, both days included. Default: the last 30 days (Indian time)."""
+    today = datetime.now(IST).date()
+    try:
+        end = date.fromisoformat(request.query_params.get("to", today.isoformat()))
+        start = date.fromisoformat(request.query_params.get("from", (end - timedelta(days=29)).isoformat()))
+    except ValueError:
+        raise ValidationError({"detail": "from and to must be dates like 2026-12-31."}) from None
+    if start > end:
+        raise ValidationError({"detail": "'from' must not be after 'to'."})
+    if (end - start).days > 365:
+        raise ValidationError({"detail": "Please choose at most one year at a time."})
+    return start.isoformat(), end.isoformat()
+
+
+def report_filter(request, tenant):
+    """The Mongo filter every report starts from: this tenant, completed sales, in the date range."""
+    start, end = get_date_range(request)
+    query = {"tenant_id": tenant["_id"], "status": "completed", "sale_date": {"$gte": start, "$lte": end}}
+    if request.query_params.get("store"):
+        store = get_store(tenant, request.query_params["store"])
+        query["store_id"] = store["_id"]
+    return query, start, end
 
 def get_int_param(request, name, default, low, high):
     try:
@@ -511,3 +537,165 @@ class SaleCancelView(APIView):
         s.is_valid(raise_exception=True)
         cancelled = cancel_sale(tenant, sale, request.user, s.validated_data["reason"])
         return Response(present_sale(cancelled))
+    
+class SalesSummaryView(APIView):
+    permission_classes = [TenantRolePermission]
+    role_needed = {"GET": "manager"}
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query, start, end = report_filter(request, tenant)
+        sales = mongo.get_db().sales
+        
+        rows = list(sales.aggregate([
+            {"$match": query},
+            {"$group": {
+                "_id": None,
+                "count": {"$sum": 1},
+                "total": {"$sum": "$total_paise"},
+                "taxable": {"$sum": "$taxable_total_paise"},
+                "gst": {"$sum": "$gst_total_paise"},
+            }},
+        ]))
+        overall = rows[0] if rows else {"count": 0, "total": 0, "taxable": 0, "gst": 0}
+        
+        by_method = sales.aggregate([
+            {"$match": query},
+            {"$group": {"_id": "$payment_method", "count": {"$sum": 1}, "total": {"$sum": "$total_paise"}}},
+            {"$sort": {"_id": 1}},
+        ])
+        cancelled = sales.count_documents({**query, "status": "cancelled"})
+        
+        average = overall["total"] // overall["count"] if overall["count"] else 0
+        return Response({
+            "from": start,
+            "to": end,
+            "sales_count": overall["count"],
+            "total": paise_to_rupees(overall["total"]),
+            "taxable_total": paise_to_rupees(overall["taxable"]),
+            "gst_total": paise_to_rupees(overall["gst"]),
+            "average_bill": paise_to_rupees(average),
+            "cancelled_count": cancelled,
+            "by_payment_method": [
+                {"method": m["_id"], "count": m["count"], "total": paise_to_rupees(m["total"])}
+                for m in by_method
+            ],
+        })
+        
+
+class DailySalesView(APIView):
+    permission_classes = [TenantRolePermission]
+    role_needed = {"GET": "manager"}
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query, start, end = report_filter(request, tenant)
+        rows = mongo.get_db().sales.aggregate([
+            {"$match": query},
+            {"$group": {
+                "_id": "$sale_date",
+                "count": {"$sum": 1},
+                "total": {"$sum": "$total_paise"},
+                "gst": {"$sum": "$gst_total_paise"},
+            }},
+        ])
+        by_day = {r["_id"]: r for r in rows}
+        
+        #  One entry for EVERY day in the range, including days with no sales.
+        days = []
+        day = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        while day <= last:
+            row = by_day.get(day.isoformat(), {"count": 0, "total": 0, "gst": 0})
+            days.append({
+                "date": day.isoformat(),
+                "sales_count": row["count"],
+                "total": paise_to_rupees(row["total"]),
+                "gst_total": paise_to_rupees(row["gst"]),
+            })
+            day += timedelta(days=1)
+        return Response({"from": start, "to": end, "days": days}) 
+    
+    
+#  Top Product : stage 10.4
+
+class TopProductsView(APIView):
+    permission_classes = [TenantRolePermission]
+    role_needed = {"GET": "manager"}
+    
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query, start, end = report_filter(request, tenant)
+        limit = get_int_param(request, "limit", 10,1,50)
+        sort_by = request.query_params.get("sort", "revenue")
+        if sort_by not in ("revenue", "quantity"):
+            raise ValidationError({"sort": ["Must be 'revenue' or 'quantity'."]})
+
+        rows = mongo.get_db().sales.aggregate([
+            {"$match": query},
+            {"$unwind": "$items"},                       # one row per sold line
+            {"$group": {
+                "_id": "$items.product_id",
+                "name": {"$first": "$items.name"},
+                "sku": {"$first": "$items.sku"},
+                "quantity": {"$sum": "$items.quantity"},
+                "revenue": {"$sum": "$items.line_total_paise"},
+            }},
+            {"$sort": {sort_by: -1, "_id": 1}},          # biggest first; _id breaks ties
+            {"$limit": limit},
+        ])
+        return Response({
+            "from": start,
+            "to": end,
+            "sort": sort_by,
+            "results": [
+                {
+                    "product": str(r["_id"]),
+                    "name": r["name"],
+                    "sku": r["sku"],
+                    "quantity_sold": r["quantity"],
+                    "revenue": paise_to_rupees(r["revenue"]),
+                }
+                for r in rows
+            ],
+        })
+        
+#  stage 10.5
+
+GST_FIELDS = ("taxable", "cgst", "sgst", "gst", "total")
+
+
+def gst_money(row):
+    """Turn one bucket (in paise) into rupee text."""
+    return {name: paise_to_rupees(row[name]) for name in GST_FIELDS}
+
+
+class GstSummaryView(APIView):
+    permission_classes = [TenantRolePermission]
+    role_needed = {"GET": "manager"}
+
+    def get(self, request, slug):
+        tenant = get_tenant(slug)
+        query, start, end = report_filter(request, tenant)
+
+        slabs = list(mongo.get_db().sales.aggregate([
+            {"$match": query},
+            {"$unwind": "$items"},
+            {"$group": {
+                "_id": "$items.gst_rate",
+                "taxable": {"$sum": "$items.taxable_paise"},
+                "cgst": {"$sum": "$items.cgst_paise"},
+                "sgst": {"$sum": "$items.sgst_paise"},
+                "gst": {"$sum": "$items.gst_paise"},
+                "total": {"$sum": "$items.line_total_paise"},
+            }},
+            {"$sort": {"_id": 1}},
+        ]))
+        totals = {name: sum(s[name] for s in slabs) for name in GST_FIELDS}
+
+        return Response({
+            "from": start,
+            "to": end,
+            "slabs": [{"gst_rate": s["_id"], **gst_money(s)} for s in slabs],
+            "totals": gst_money(totals),
+        })

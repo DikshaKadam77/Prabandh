@@ -38,3 +38,5 @@ def ensure_indexes(db=None):
     db.sales.create_index([("tenant_id", ASCENDING), ("invoice_no", ASCENDING)], unique=True)
     
     db.sales.create_index([("tenant_id", ASCENDING), ("created_at", DESCENDING)])
+    
+    db.sales.create_index([("tenant_id", ASCENDING), ("sale_date", DESCENDING)])

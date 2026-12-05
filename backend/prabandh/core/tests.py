@@ -10,6 +10,7 @@ from django.test import SimpleTestCase, override_settings
 from rest_framework.test import APIClient
 
 from core import mongo
+from core.sales import IST
 
 
 # Real password hashing is slow on purpose. Tests use a fast one so they finish quickly.
@@ -967,3 +968,141 @@ class CancelSaleTests(SaleTestCase):
     def test_unknown_sale_is_404(self):
         self.log_in_as(self.manager)
         self.assertEqual(self.c.post(f"{self.url}hello/cancel/", {}, format="json").status_code, 404)
+        
+
+class SaleDateTests(SaleTestCase):
+    def test_new_sales_get_a_sale_date(self):
+        self.log_in_as(self.cashier)
+        self.sell()
+        sale = self.db.sales.find_one({})
+        datetime.strptime(sale["sale_date"], "%Y-%m-%d")        # raises if it is not a plain date
+
+    def test_a_late_night_sale_lands_on_the_indian_day(self):
+        utc = datetime(2026, 12, 3, 19, 30, tzinfo=timezone.utc)   # 1:00 am on 4 Dec in India
+        self.assertEqual(utc.astimezone(IST).date().isoformat(), "2026-12-04")
+
+
+class ReportTests(SaleTestCase):
+    def sell_on(self, day, **kwargs):
+        """Make a sale as the cashier, then pretend it happened on `day`."""
+        self.log_in_as(self.cashier)
+        r = self.sell(**kwargs)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.db.sales.update_one({"_id": ObjectId(r.json()["id"])}, {"$set": {"sale_date": day}})
+        return r.json()["id"]
+
+    def setUp(self):
+        super().setUp()
+        # 1 Dec: rice x2 + oil x1, UPI = 284.00
+        self.sell_on("2026-12-01")
+        # 3 Dec: rice x1, cash = 89.50 and kurta x1, card = 799.00
+        self.sell_on("2026-12-03", items=[{"product": self.rice, "quantity": 1}], payment_method="cash")
+        self.sell_on("2026-12-03", store=self.fashion, payment_method="card",
+                     items=[{"product": self.kurta, "quantity": 1}])
+        # 2 Dec: oil x1 = 105.00, then cancelled
+        cancelled = self.sell_on("2026-12-02", items=[{"product": self.oil, "quantity": 1}])
+        self.log_in_as(self.manager)
+        self.c.post(f"{self.url}{cancelled}/cancel/", {}, format="json")
+        # 15 Nov: outside the range we ask for
+        self.sell_on("2026-11-15", items=[{"product": self.rice, "quantity": 1}])
+
+        self.log_in_as(self.manager)
+        self.base = f"/api/tenants/{self.t}/reports/"
+        self.range = "?from=2026-12-01&to=2026-12-31"
+
+    # ---- sales summary ------------------------------------------------
+    def test_sales_summary(self):
+        r = self.c.get(self.base + "sales-summary/" + self.range)
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual(
+            (d["sales_count"], d["total"], d["taxable_total"], d["gst_total"], d["average_bill"], d["cancelled_count"]),
+            (3, "1172.50", "1069.11", "103.39", "390.83", 1),
+        )
+        self.assertEqual(d["by_payment_method"], [
+            {"method": "card", "count": 1, "total": "799.00"},
+            {"method": "cash", "count": 1, "total": "89.50"},
+            {"method": "upi", "count": 1, "total": "284.00"},
+        ])
+
+    def test_summary_can_be_limited_to_one_store(self):
+        d = self.c.get(self.base + "sales-summary/" + self.range + f"&store={self.fashion}").json()
+        self.assertEqual((d["sales_count"], d["total"]), (1, "799.00"))
+
+    def test_unknown_store_is_404(self):
+        r = self.c.get(self.base + "sales-summary/" + self.range + "&store=hello")
+        self.assertEqual(r.status_code, 404)
+
+    def test_an_empty_range_gives_zeros(self):
+        d = self.c.get(self.base + "sales-summary/?from=2025-01-01&to=2025-01-31").json()
+        self.assertEqual((d["sales_count"], d["total"], d["average_bill"], d["by_payment_method"]),
+                         (0, "0.00", "0.00", []))
+
+    def test_bad_dates_are_rejected(self):
+        for q in ("?from=hello", "?from=2026-12-05&to=2026-12-01", "?from=2024-01-01&to=2026-12-31"):
+            r = self.c.get(self.base + "sales-summary/" + q)
+            self.assertEqual(r.status_code, 400, q)
+
+    # ---- daily sales --------------------------------------------------
+    def test_daily_sales_lists_every_day_even_empty_ones(self):
+        d = self.c.get(self.base + "daily-sales/?from=2026-12-01&to=2026-12-04").json()
+        self.assertEqual(
+            [(x["date"], x["sales_count"], x["total"], x["gst_total"]) for x in d["days"]],
+            [("2026-12-01", 1, "284.00", "13.52"),
+             ("2026-12-02", 0, "0.00", "0.00"),          # only a cancelled sale: not counted
+             ("2026-12-03", 2, "888.50", "89.87"),
+             ("2026-12-04", 0, "0.00", "0.00")],
+        )
+
+    def test_daily_sales_covers_the_whole_month(self):
+        self.assertEqual(len(self.c.get(self.base + "daily-sales/" + self.range).json()["days"]), 31)
+
+    # ---- top products -------------------------------------------------
+    def test_top_products_by_revenue(self):
+        d = self.c.get(self.base + "top-products/" + self.range).json()
+        self.assertEqual(
+            [(p["name"], p["quantity_sold"], p["revenue"]) for p in d["results"]],
+            [("Kurta", 1, "799.00"), ("Rice", 3, "268.50"), ("Oil", 1, "105.00")],
+        )
+
+    def test_top_products_by_quantity_and_limit(self):
+        d = self.c.get(self.base + "top-products/" + self.range + "&sort=quantity&limit=1").json()
+        self.assertEqual([(p["name"], p["quantity_sold"]) for p in d["results"]], [("Rice", 3)])
+
+    def test_top_products_rejects_a_bad_sort_or_limit(self):
+        self.assertEqual(self.c.get(self.base + "top-products/?sort=colour").status_code, 400)
+        self.assertEqual(self.c.get(self.base + "top-products/?limit=abc").status_code, 400)
+
+    # ---- GST ----------------------------------------------------------
+    def test_gst_summary_per_slab(self):
+        d = self.c.get(self.base + "gst-summary/" + self.range).json()
+        self.assertEqual(d["slabs"], [
+            {"gst_rate": 5, "taxable": "355.72", "cgst": "8.89", "sgst": "8.89", "gst": "17.78", "total": "373.50"},
+            {"gst_rate": 12, "taxable": "713.39", "cgst": "42.80", "sgst": "42.81", "gst": "85.61", "total": "799.00"},
+        ])
+        self.assertEqual(d["totals"],
+                         {"taxable": "1069.11", "cgst": "51.69", "sgst": "51.70", "gst": "103.39", "total": "1172.50"})
+
+    def test_gst_totals_match_the_sales_summary(self):
+        gst = self.c.get(self.base + "gst-summary/" + self.range).json()["totals"]
+        summary = self.c.get(self.base + "sales-summary/" + self.range).json()
+        self.assertEqual((gst["gst"], gst["taxable"], gst["total"]),
+                         (summary["gst_total"], summary["taxable_total"], summary["total"]))
+
+    # ---- who may read reports ----------------------------------------
+    def test_only_managers_and_owners_can_read_reports(self):
+        for name in ("sales-summary", "daily-sales", "top-products", "gst-summary"):
+            url = self.base + name + "/" + self.range
+            self.log_in_as(self.cashier)
+            self.assertEqual(self.c.get(url).status_code, 403, name)
+            self.log_in_as(self.owner)
+            self.assertEqual(self.c.get(url).status_code, 200, name)
+            self.log_in_as(self.manager)
+            self.assertEqual(self.c.get(url).status_code, 200, name)
+            self.log_out()
+            self.assertEqual(self.c.get(url).status_code, 401, name)
+
+    def test_another_tenants_owner_gets_404(self):
+        self.make_tenant("other")                        # now logged in as other's owner
+        for name in ("sales-summary", "daily-sales", "top-products", "gst-summary"):
+            self.assertEqual(self.c.get(self.base + name + "/").status_code, 404, name)

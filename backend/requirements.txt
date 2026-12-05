@@ -8,4 +8,4 @@ python-dotenv==1.2.4
 sqlparse==0.6.1
 tzdata==2026.6
 mongomock==4.3.0
-PyJWT==2.1.5.1
+PyJWT==2.15.1

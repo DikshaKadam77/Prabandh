@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from rest_framework.exceptions import NotFound, ValidationError
 
@@ -8,6 +8,7 @@ from .billing import invoice_totals, line_amounts, next_invoice_number
 from .stock import apply_movement
 from .utils import Conflict, to_oid
 
+IST = timezone(timedelta(hours=5, minutes=30))
 
 def _undo(tenant, user, done, reason):
     """Put back the stock of every line that was already taken."""
@@ -64,6 +65,7 @@ def create_sale(tenant, store, user, items, payment_method, customer_name):
 
     # 3. Only now take an invoice number (so failed sales don't leave gaps) and save.
     totals = invoice_totals(amounts_list)
+    created_at = datetime.now(timezone.utc)
     sale = {
         "tenant_id": tenant["_id"],
         "store_id": store["_id"],
@@ -77,7 +79,8 @@ def create_sale(tenant, store, user, items, payment_method, customer_name):
         "taxable_total_paise": totals["taxable_total"],
         "gst_total_paise": totals["gst_total"],
         "created_by": user["_id"],
-        "created_at": datetime.now(timezone.utc),
+        "created_at": created_at,
+        "sale_date": created_at.astimezone(IST).date().isoformat(),     # the day, in Indian time
     }
     try:
         sale["_id"] = db.sales.insert_one(sale).inserted_id
